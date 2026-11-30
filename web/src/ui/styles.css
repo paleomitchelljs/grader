@@ -470,3 +470,10 @@ button.secondary:focus-visible { outline: 2px solid var(--mds-fg); outline-offse
   padding: 1px 4px;
   border-radius: var(--mds-radius-1);
 }
+
+/* ---------------- 202 peer review ---------------- */
+.peer-layout { grid-template-columns: 180px 1fr 380px; margin-top: var(--mds-sp-3); }
+.peer-sidebar { overflow-y: auto; }
+.peer-table td.peer-flag { background: var(--warn-bg); }
+.peer-table td.peer-edited { font-weight: 700; color: var(--mds-accent); }
+.page-item .peer-flag-chip { color: var(--warn); font-weight: 600; }

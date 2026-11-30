@@ -7,8 +7,9 @@ import { store } from '../state';
 import { mountUploadPanel } from './upload-panel';
 import { mountReviewPanel } from './review-panel';
 import { mountStatsPanel } from './stats-panel';
+import { mountPeerPanel } from '../presentations/panel';
 
-type TabId = 'upload' | 'review' | 'stats';
+type TabId = 'upload' | 'review' | 'stats' | 'peer';
 
 export function mountApp(root: HTMLElement) {
   root.innerHTML = '';
@@ -28,6 +29,7 @@ export function mountApp(root: HTMLElement) {
     if (activeTab === 'upload') cleanup = mountUploadPanel(main);
     else if (activeTab === 'review') cleanup = mountReviewPanel(main);
     else if (activeTab === 'stats') cleanup = mountStatsPanel(main);
+    else if (activeTab === 'peer') cleanup = mountPeerPanel(main);
     updateTabButtons();
   };
 
@@ -86,6 +88,7 @@ function renderHeader(): HTMLElement {
       <button data-tab="upload" class="active">Upload</button>
       <button data-tab="review" disabled>Review &amp; edit</button>
       <button data-tab="stats" disabled>Stats</button>
+      <button data-tab="peer">202 peer review</button>
     </nav>
   `;
   return header;
