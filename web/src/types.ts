@@ -135,8 +135,60 @@ export const DEFAULT_CONFIG: SheetConfig = LAYOUT_50Q;
  */
 export function configForColumns(numColumns: number, base: SheetConfig): SheetConfig | null {
   const template = numColumns === 3 ? LAYOUT_50Q : numColumns === 4 ? LAYOUT_100Q : null;
-  if (!template) return null;
+  if (!template) {
+    if (numColumns >= 1 && numColumns <= 6) return provisionalConfig(numColumns, base);
+    return null;
+  }
   return { ...template, fillThreshold: base.fillThreshold, bubbleRadius: base.bubbleRadius };
+}
+
+/**
+ * A starting config for a column count with no named layout. Row and choice
+ * counts are placeholders — layout inference (cv/layout.ts) corrects them
+ * from the rectified page once the fiducials are in hand.
+ */
+function provisionalConfig(numColumns: number, base: SheetConfig): SheetConfig {
+  const numQuestions = numColumns * 17;
+  return {
+    ...base,
+    numQuestions,
+    numColumns,
+    columns: defaultColumns(numQuestions, numColumns),
+  };
+}
+
+/**
+ * Build a config for an inferred layout, reusing a named template when the
+ * signature matches so its hand-tuned fields carry over.
+ */
+export function configForLayout(
+  numQuestions: number,
+  numColumns: number,
+  numChoices: number,
+  columns: ReadonlyArray<readonly [number, number]>,
+  base: SheetConfig,
+): SheetConfig {
+  for (const template of [LAYOUT_50Q, LAYOUT_100Q]) {
+    if (
+      template.numQuestions === numQuestions &&
+      template.numColumns === numColumns &&
+      template.numChoices === numChoices
+    ) {
+      return { ...template, fillThreshold: base.fillThreshold, bubbleRadius: base.bubbleRadius };
+    }
+  }
+  return {
+    ...base,
+    numQuestions,
+    numColumns,
+    numChoices,
+    columns,
+  };
+}
+
+/** Stable identity for "same sheet layout" comparisons (consensus voting). */
+export function layoutKey(config: SheetConfig): string {
+  return `${config.numQuestions}q/${config.numColumns}col/${config.numChoices}ch`;
 }
 
 /**

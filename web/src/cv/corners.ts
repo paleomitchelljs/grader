@@ -18,10 +18,13 @@
 
 import { cv } from './opencv-loader';
 
-// Default aspect for the 50q/3col sheet (180mm wide, 160mm TL-to-BL). Callers
-// that know the layout (rectify.ts) override this so the plausibility check
-// adapts to taller sheets like the 100q/4col template.
-const DEFAULT_EXPECTED_ASPECT = 180 / 160;
+// Loose plausibility range for the corner-box aspect (width/height). The
+// template's reading area is 180mm wide and 5 + rows*7 + 7.17 mm tall, so
+// any question count from ~4 rows (aspect ~4.5) to ~40 rows (aspect ~0.61)
+// lands inside this window. The actual row count is inferred downstream from
+// the measured aspect — this check only rejects quads that can't be a sheet.
+const MIN_PLAUSIBLE_ASPECT = 0.55;
+const MAX_PLAUSIBLE_ASPECT = 5.0;
 
 export type CornerCandidate = {
   cx: number;
@@ -103,18 +106,20 @@ export function findCornerCandidates(imageData: ImageData): CornerCandidate[] {
   return out;
 }
 
-export function findFourCorners(
-  imageData: ImageData,
-  expectedAspect: number = DEFAULT_EXPECTED_ASPECT,
-): CornerQuad | null {
+export function findFourCorners(imageData: ImageData): CornerQuad | null {
   const w = imageData.width;
   const h = imageData.height;
   const candidates = findCornerCandidates(imageData);
   if (candidates.length < 4) return null;
 
-  // Bucket by image quadrant. Order matches [TL, TR, BR, BL] clockwise.
-  const cx = w / 2;
-  const cy = h / 2;
+  // Bucket by quadrant around the candidates' own extent midpoint, not the
+  // image centre: on a short sheet (few question rows) all four fiducials sit
+  // in the top half of the page, and image-centre bucketing would leave the
+  // bottom quadrants empty. Order matches [TL, TR, BR, BL] clockwise.
+  const cxs = candidates.map(c => c.cx);
+  const cys = candidates.map(c => c.cy);
+  const cx = (Math.min(...cxs) + Math.max(...cxs)) / 2;
+  const cy = (Math.min(...cys) + Math.max(...cys)) / 2;
   const buckets: CornerCandidate[][] = [[], [], [], []];
   for (const c of candidates) {
     const bottom = c.cy > cy;
@@ -146,7 +151,7 @@ export function findFourCorners(
   const tr = winners[1]!;
   const br = winners[2]!;
   const bl = winners[3]!;
-  if (!isPlausibleRectangle(tl, tr, br, bl, expectedAspect)) return null;
+  if (!isPlausibleRectangle(tl, tr, br, bl)) return null;
   return [tl, tr, br, bl];
 }
 
@@ -162,7 +167,6 @@ function isPlausibleRectangle(
   tr: readonly [number, number],
   br: readonly [number, number],
   bl: readonly [number, number],
-  expectedAspect: number,
 ): boolean {
   const hTop = Math.hypot(tr[0] - tl[0], tr[1] - tl[1]);
   const hBot = Math.hypot(br[0] - bl[0], br[1] - bl[1]);
@@ -173,6 +177,5 @@ function isPlausibleRectangle(
   if (Math.abs(vLeft - vRight) / Math.max(vLeft, vRight) > 0.25) return false;
 
   const aspect = (hTop + hBot) / (vLeft + vRight);
-  if (aspect < expectedAspect * 0.7 || aspect > expectedAspect * 1.3) return false;
-  return true;
+  return aspect >= MIN_PLAUSIBLE_ASPECT && aspect <= MAX_PLAUSIBLE_ASPECT;
 }

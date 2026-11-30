@@ -61,8 +61,11 @@ function renderMarkup(): string {
       </div>
       <p class="small-note">
         Sheet layout (questions, choices, columns) is auto-detected from the
-        fiducial markers — both the 50q and 100q templates are recognised.
-        Lower the threshold if students marked lightly with pencil.
+        fiducial markers and printed bubble grid — any sheet printed from the
+        LaTeX template is recognised, including nonstandard question and
+        choice counts. The fill threshold also adapts per page, so faint
+        pencil is normally handled automatically; this box is the upper bound
+        used when a page has no clearly-marked bubbles.
       </p>
     </div>
 

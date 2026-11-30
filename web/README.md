@@ -10,6 +10,7 @@ npm install
 npm run dev        # http://localhost:5173/grader/
 npm run build      # typechecks, then emits ../docs/ (the Pages source)
 npm run typecheck  # tsc --noEmit
+npm test           # headless CV regression suite (synthetic sheets, see test/)
 ```
 
 ## Stack
@@ -25,7 +26,13 @@ npm run typecheck  # tsc --noEmit
 - **Local-only.** No `fetch()` after page load. No cookies. No persistent storage of student data. Closing the tab erases everything.
 - **Edit flow is the centerpiece.** Click any bubble on the overlay to toggle it — edits feed both the downloaded CSV and the annotated PDF. A "Clear all edits" button on each page is the escape hatch when a scan is so noisy that manual entry beats correcting detection.
 - **No OCR.** The cropped name-handwriting region sits next to a type-to-filter roster dropdown. Manual assignment is faster and more accurate than OCR.
-- **Configurable.** `numQuestions`, `numChoices`, `numColumns`, `fillThreshold` are UI inputs, defaulting to 50 / 6 / 3 / 0.14.
+- **Self-calibrating.** The sheet layout is read off the page, not configured: column count from the anchor discs, row count from the fiducial-box aspect ratio, choice count and ragged last rows from the printed bubble outlines, anchor positions from the discs themselves. Any sheet printed from the LaTeX template works, including nonstandard question/choice counts and drifted print margins. The fill threshold adapts per page from the darkness distribution (min of adaptive and the configured absolute cutoff), so faint pencil and dark pen both read correctly.
+
+## Testing
+
+`npm test` runs a vitest suite that renders synthetic sheets (implemented in `test/synthetic.ts` directly from the LaTeX template's geometry, deliberately not sharing constants with the scanner) and pushes them through the real pipeline headless. Cases cover both named layouts, nonstandard layouts, upside-down scans, fit-to-page scaling, margin drift, faint pencil, mixed pen/pencil, blank pages, and noisy 300 DPI scans. Run it whenever marker detection or bubble sampling changes.
+
+Note for Node: OpenCV.js is loaded in tests through `test/opencv-node-shim.ts` because the Emscripten module's self-resolving `then` hangs vitest's module interop if imported directly.
 
 ## Layout
 

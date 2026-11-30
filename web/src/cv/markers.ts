@@ -104,6 +104,71 @@ function findMarkerCandidates(imageData: ImageData): { corners: Candidate[]; anc
 }
 
 /**
+ * Detect solid anchor discs inside a horizontal band of the image.
+ *
+ * Used on the *rectified* page, where the anchor row's y-position is known
+ * precisely, to measure where the columns actually are instead of assuming
+ * the template's nominal margins. Size filters are in template millimetres
+ * via mmToPx, so this works at any scan DPI.
+ */
+export function detectAnchorDiscs(
+  imageData: ImageData,
+  yTop: number,
+  yBottom: number,
+  mmToPx: number,
+): Array<{ cx: number; cy: number }> {
+  const w = imageData.width;
+  const yA = Math.max(0, Math.floor(yTop));
+  const yB = Math.min(imageData.height, Math.ceil(yBottom));
+  if (yB - yA < 3) return [];
+
+  // Anchor discs are 3.7mm in diameter; allow generous print/scan variation.
+  const minSide = 2.4 * mmToPx;
+  const maxSide = 5.4 * mmToPx;
+
+  const band = new ImageData(imageData.data.slice(yA * w * 4, yB * w * 4), w, yB - yA);
+
+  const src = cv.matFromImageData(band);
+  const gray = new cv.Mat();
+  const binary = new cv.Mat();
+  const contours = new cv.MatVector();
+  const hierarchy = new cv.Mat();
+  const out: Array<{ cx: number; cy: number }> = [];
+  try {
+    cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+    cv.threshold(gray, binary, 0, 255, cv.THRESH_BINARY_INV | cv.THRESH_OTSU);
+    cv.findContours(binary, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+
+    for (let i = 0; i < contours.size(); i++) {
+      const cnt = contours.get(i);
+      const area = cv.contourArea(cnt);
+      const rect = cv.boundingRect(cnt);
+      const perim = cv.arcLength(cnt, true);
+      cnt.delete();
+
+      const longSide = Math.max(rect.width, rect.height);
+      const shortSide = Math.max(1, Math.min(rect.width, rect.height));
+      if (longSide > maxSide || shortSide < minSide) continue;
+      if (longSide / shortSide > 1.4) continue;
+      const fill = area / (rect.width * rect.height);
+      if (fill < 0.7) continue;
+      const circularity = perim > 0 ? (4 * Math.PI * area) / (perim * perim) : 0;
+      if (circularity < 0.75) continue;
+
+      out.push({ cx: rect.x + rect.width / 2, cy: yA + rect.y + rect.height / 2 });
+    }
+  } finally {
+    src.delete();
+    gray.delete();
+    binary.delete();
+    contours.delete();
+    hierarchy.delete();
+  }
+  out.sort((a, b) => a.cx - b.cx);
+  return out;
+}
+
+/**
  * Count the column-anchor circles in the page header. Used to pick between
  * sheet layouts (3 → 50q, 4 → 100q) before the rest of the pipeline locks in
  * a config. Returns null if we can't find a confident header cluster.
@@ -114,13 +179,31 @@ function findMarkerCandidates(imageData: ImageData): { corners: Candidate[]; anc
  */
 export function detectColumnCount(imageData: ImageData): number | null {
   const { anchors } = findMarkerCandidates(imageData);
-  if (anchors.length < 3) return null;
+  if (anchors.length < 2) return null;
   const sorted = [...anchors].sort((a, b) => a.cy - b.cy);
-  const topY = sorted[0].cy;
   const tolerance = 0.015 * imageData.height; // ~30px at h≈2000
-  const headerRow = sorted.filter(a => Math.abs(a.cy - topY) < tolerance);
-  if (headerRow.length < 3) return null;
-  return headerRow.length;
+
+  // Walk clusters top-down and take the first one that looks like a header
+  // row: at least 2 discs spanning a good fraction of the page width, in the
+  // upper half. Seeding from each candidate (not just the topmost) means one
+  // stray blob above the header can't sink detection, and requiring spatial
+  // coherence means a heavily-marked bubble row can't masquerade as a header
+  // (those sit lower anyway).
+  let i = 0;
+  while (i < sorted.length) {
+    const seedY = sorted[i]!.cy;
+    let j = i;
+    while (j < sorted.length && sorted[j]!.cy - seedY < tolerance) j++;
+    const cluster = sorted.slice(i, j);
+    const xs = cluster.map(a => a.cx);
+    const span = Math.max(...xs) - Math.min(...xs);
+    const inUpperHalf = seedY < 0.5 * imageData.height;
+    if (cluster.length >= 2 && cluster.length <= 6 && span > 0.35 * imageData.width && inUpperHalf) {
+      return cluster.length;
+    }
+    i = j;
+  }
+  return null;
 }
 
 /**

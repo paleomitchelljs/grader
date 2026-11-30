@@ -58,6 +58,11 @@ export function renderOverlay(opts: {
 
   const maxRows = Math.max(...config.columns.map(([a, b]) => b - a + 1));
   const rowHeight = maxRows > 1 ? (gridParams.bottomY - gridParams.topY) / (maxRows - 1) : 0;
+  // Click target scales with the detected bubble pitch (like the sampler);
+  // the config's fixed pixel radius is the no-markers fallback.
+  const hitRadius = gridParams.bubblePitch != null
+    ? Math.max(gridParams.bubblePitch / 3, 14)
+    : Math.max(config.bubbleRadius, 14);
 
   const bubbles: BubbleHit[] = [];
 
@@ -107,7 +112,7 @@ export function renderOverlay(opts: {
           ctx.stroke();
         }
 
-        bubbles.push({ qNum, letter, x, y, r: Math.max(config.bubbleRadius, 14) });
+        bubbles.push({ qNum, letter, x, y, r: hitRadius });
       });
     }
   }

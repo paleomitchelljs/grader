@@ -10,6 +10,7 @@ import { renderPdfPages } from './pdf/load';
 import { cvReady } from './cv/opencv-loader';
 import { processPage } from './cv/pipeline';
 import { store } from './state';
+import { layoutKey } from './types';
 import type { PageResult, SheetConfig } from './types';
 
 // Let the event loop run a task queue tick — paints progress, flushes log DOM,
@@ -67,7 +68,7 @@ export async function runProcessing(): Promise<void> {
     // because of a stray hand-drawn mark near a fiducial) would lock the
     // store config to the wrong layout for the entire batch.
     const consensusConfig = pickConsensus(entries);
-    const disagreeing = entries.filter(e => e.configUsed.numColumns !== consensusConfig.numColumns);
+    const disagreeing = entries.filter(e => layoutKey(e.configUsed) !== layoutKey(consensusConfig));
     if (disagreeing.length > 0) {
       const pageNums = disagreeing.map(e => e.pageNum);
       store.appendLog(
@@ -135,27 +136,34 @@ async function runPage(
   trackStage: StageTracker,
   forceConfig = false,
 ): Promise<{ result: PageResult; configUsed: SheetConfig; pageNum: number }> {
-  const { result, configUsed } = await processPage(pageNum - 1, bitmap, config, trackStage, { forceConfig });
+  const { result, configUsed, effectiveThreshold } = await processPage(pageNum - 1, bitmap, config, trackStage, { forceConfig });
   const numAnswered = [...result.detectedAnswers.values()].filter(s => s.size > 0).length;
   const markerNote = result.gridParams.markersUsed ? 'markers OK' : 'markers fallback';
-  store.appendLog(`  page ${pageNum}: ${numAnswered} answers detected, ${configUsed.numColumns}-col (${markerNote})`);
+  const threshNote = Math.abs(effectiveThreshold - config.fillThreshold) > 0.005
+    ? `, threshold ${effectiveThreshold.toFixed(2)} (adaptive)`
+    : '';
+  store.appendLog(`  page ${pageNum}: ${numAnswered} answers detected, ${configUsed.numColumns}-col (${markerNote}${threshNote})`);
   return { result, configUsed, pageNum };
 }
 
 function pickConsensus(entries: Array<{ configUsed: SheetConfig }>): SheetConfig {
-  // Tally column counts; pick the highest-count winner. Ties broken by the
-  // larger layout (more columns) since the failure mode here is "missed an
-  // anchor", not "saw a phantom one".
-  const counts = new Map<number, { count: number; config: SheetConfig }>();
+  // Tally full layout signatures (questions/columns/choices); pick the
+  // highest-count winner. Ties broken by the larger layout since the failure
+  // mode is "missed a marker or a printed ring", not "saw a phantom one".
+  const counts = new Map<string, { count: number; config: SheetConfig }>();
   for (const e of entries) {
-    const k = e.configUsed.numColumns;
+    const k = layoutKey(e.configUsed);
     const cur = counts.get(k);
     if (cur) cur.count += 1;
     else counts.set(k, { count: 1, config: e.configUsed });
   }
   let best: { count: number; config: SheetConfig } | null = null;
   for (const v of counts.values()) {
-    if (!best || v.count > best.count || (v.count === best.count && v.config.numColumns > best.config.numColumns)) {
+    if (
+      !best ||
+      v.count > best.count ||
+      (v.count === best.count && v.config.numQuestions > best.config.numQuestions)
+    ) {
       best = v;
     }
   }

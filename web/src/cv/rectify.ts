@@ -20,7 +20,7 @@
 import { cv } from './opencv-loader';
 import type { Markers, SheetConfig } from '../types';
 import { findFourCorners } from './corners';
-import { detectSheetMarkers } from './markers';
+import { detectAnchorDiscs, detectSheetMarkers } from './markers';
 
 const TEMPLATE_WIDTH_MM = 180;            // TL to TR
 const TEMPLATE_ANCHOR_Y_OFFSET_MM = 5;    // anchor y = TL_y + 5mm (60mm - 55mm)
@@ -53,11 +53,7 @@ export type RectifyResult = {
 };
 
 export function rectifyPage(imageData: ImageData, config: SheetConfig): RectifyResult {
-  const maxRows = maxRowsFromConfig(config);
-  const heightMm = templateHeightMm(maxRows);
-  const expectedAspect = TEMPLATE_WIDTH_MM / heightMm;
-
-  const corners = findFourCorners(imageData, expectedAspect);
+  const corners = findFourCorners(imageData);
   if (!corners) {
     const legacy = detectSheetMarkers(imageData, config);
     console.warn('[grader] rectify: could not find 4 corners, using legacy path', {
@@ -72,6 +68,29 @@ export function rectifyPage(imageData: ImageData, config: SheetConfig): RectifyR
 
   const hLenTop = Math.hypot(tr[0] - tl[0], tr[1] - tl[1]);
   const hLenBottom = Math.hypot(br[0] - bl[0], br[1] - bl[1]);
+  const vLenLeft = Math.hypot(bl[0] - tl[0], bl[1] - tl[1]);
+  const vLenRight = Math.hypot(br[0] - tr[0], br[1] - tr[1]);
+
+  // The corner box's measured aspect encodes the sheet's row count (height =
+  // 5 + rows*7 + 7.17 mm on a 180mm width). Rows are 7mm ≈ 4-5% of the
+  // height, well above scanner aspect error, so rounding recovers the exact
+  // count — this is what lets a 40-question sheet rectify correctly when the
+  // app was expecting a 50-question one. An implausible result (wildly
+  // cropped scan, wrong quad) falls back to the configured layout.
+  const aspectObs = (hLenTop + hLenBottom) / (vLenLeft + vLenRight);
+  const rowsFromAspect = Math.round(
+    (TEMPLATE_WIDTH_MM / aspectObs - TEMPLATE_ANCHOR_Y_OFFSET_MM - TEMPLATE_LAST_ROW_TO_BL_MM)
+    / TEMPLATE_ROW_PITCH_MM,
+  );
+  const configRows = maxRowsFromConfig(config);
+  const maxRows = rowsFromAspect >= 3 && rowsFromAspect <= 40 ? rowsFromAspect : configRows;
+  if (maxRows !== configRows) {
+    console.info('[grader] rectify: row count inferred from corner aspect', {
+      aspectObs: +aspectObs.toFixed(3), rowsFromAspect, configRows,
+    });
+  }
+  const heightMm = templateHeightMm(maxRows);
+
   const canonicalW = 0.5 * (hLenTop + hLenBottom);
   const canonicalH = canonicalW * (heightMm / TEMPLATE_WIDTH_MM);
 
@@ -114,9 +133,10 @@ export function rectifyPage(imageData: ImageData, config: SheetConfig): RectifyR
   const mmToPx = canonicalW / TEMPLATE_WIDTH_MM;
   const anchorY = tlY + TEMPLATE_ANCHOR_Y_OFFSET_MM * mmToPx;
   const anchorXOffsetsMm = templateAnchorXOffsetsMm(config.numColumns, config.numChoices);
-  const anchors = anchorXOffsetsMm.map(
+  const predictedAnchors = anchorXOffsetsMm.map(
     offsetMm => [tlX + offsetMm * mmToPx, anchorY] as const,
   );
+  const anchors = snapAnchorsToDetections(rectifiedData, predictedAnchors, mmToPx, tlY);
 
   const rectifiedMarkers: Markers = {
     tl: [tlX, tlY],
@@ -130,8 +150,8 @@ export function rectifyPage(imageData: ImageData, config: SheetConfig): RectifyR
   console.info('[grader] rectify: applied perspective warp', {
     detectedTL: tl, detectedTR: tr, detectedBR: br, detectedBL: bl,
     hLenTop: +hLenTop.toFixed(1), hLenBottom: +hLenBottom.toFixed(1),
-    vLenLeft: +Math.hypot(bl[0] - tl[0], bl[1] - tl[1]).toFixed(1),
-    vLenRight: +Math.hypot(br[0] - tr[0], br[1] - tr[1]).toFixed(1),
+    vLenLeft: +vLenLeft.toFixed(1),
+    vLenRight: +vLenRight.toFixed(1),
     canonicalW: +canonicalW.toFixed(1),
     canonicalH: +canonicalH.toFixed(1),
     anchorsTemplateMm: anchorXOffsetsMm.map(mm => +mm.toFixed(2)),
@@ -139,6 +159,84 @@ export function rectifyPage(imageData: ImageData, config: SheetConfig): RectifyR
   });
 
   return { imageData: rectifiedData, markers: rectifiedMarkers, rectified: true };
+}
+
+/**
+ * Snap template-predicted anchor positions to the solid discs actually
+ * printed on the sheet.
+ *
+ * The prediction assumes the template's nominal margins; sheets printed from
+ * a tweaked template (different anchor spacing, shifted columns, different
+ * choice count) put the discs somewhere else, and blindly trusting the
+ * prediction misplaces the whole bubble grid. In the rectified frame the
+ * anchor row's y is known within a millimetre or two, so we detect discs in
+ * that band and move each predicted anchor to its nearest detection. A
+ * prediction with no detection nearby stays where it was — a page with dirt
+ * or a missing disc is never worse than the old behavior.
+ *
+ * When the number of detected discs equals the number of expected columns we
+ * trust the detections outright (assigned left-to-right), with no distance
+ * limit: a template with a different choice count moves the later anchors by
+ * more than a snap window (up to 12mm+), and the disc count matching is
+ * already strong evidence we found the real anchor row.
+ */
+function snapAnchorsToDetections(
+  rectifiedData: ImageData,
+  predicted: ReadonlyArray<readonly [number, number]>,
+  mmToPx: number,
+  tlY: number,
+): Array<readonly [number, number]> {
+  const bandTop = tlY + (TEMPLATE_ANCHOR_Y_OFFSET_MM - 3.5) * mmToPx;
+  const bandBottom = tlY + (TEMPLATE_ANCHOR_Y_OFFSET_MM + 4.5) * mmToPx;
+  const discs = detectAnchorDiscs(rectifiedData, bandTop, bandBottom, mmToPx);
+  if (discs.length === 0) return [...predicted];
+
+  if (discs.length === predicted.length) {
+    const assigned = discs.map(d => [d.cx, d.cy] as const);
+    const maxShiftMm = Math.max(
+      ...assigned.map((a, i) => Math.abs(a[0] - predicted[i]![0]) / mmToPx),
+    );
+    if (maxShiftMm > 0.8) {
+      console.info('[grader] rectify: using detected anchor discs directly', {
+        count: discs.length, maxShiftMm: +maxShiftMm.toFixed(2),
+      });
+    }
+    return assigned;
+  }
+
+  // Snap window: generous enough to absorb margin drift and choice-count
+  // spacing differences (~6mm), tight enough not to jump to a neighboring
+  // column (columns are ≥40mm apart on every plausible layout).
+  const colSpacingPx = predicted.length > 1
+    ? Math.abs(predicted[1]![0] - predicted[0]![0])
+    : Number.POSITIVE_INFINITY;
+  const snapWindow = Math.min(9 * mmToPx, 0.45 * colSpacingPx);
+
+  const used = new Set<number>();
+  const snapped = predicted.map(([px, py]) => {
+    let bestIdx = -1;
+    let bestDist = snapWindow;
+    discs.forEach((d, i) => {
+      if (used.has(i)) return;
+      const dist = Math.abs(d.cx - px);
+      if (dist < bestDist) { bestDist = dist; bestIdx = i; }
+    });
+    if (bestIdx === -1) return [px, py] as const;
+    used.add(bestIdx);
+    return [discs[bestIdx]!.cx, discs[bestIdx]!.cy] as const;
+  });
+
+  const moved = snapped.filter((s, i) => Math.abs(s[0] - predicted[i]![0]) > 0.8 * mmToPx);
+  if (moved.length > 0) {
+    console.info('[grader] rectify: snapped anchors to detected discs', {
+      discsFound: discs.length,
+      snappedCount: used.size,
+      maxShiftMm: +Math.max(
+        ...snapped.map((s, i) => Math.abs(s[0] - predicted[i]![0]) / mmToPx),
+      ).toFixed(2),
+    });
+  }
+  return snapped;
 }
 
 /**

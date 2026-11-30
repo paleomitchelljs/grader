@@ -9,27 +9,39 @@
  */
 
 import type { PageResult, SheetConfig } from '../types';
-import { configForColumns } from '../types';
+import { configForColumns, layoutKey } from '../types';
 import { analyzeBubbleGrid } from './bubbles';
 import { computeGridParams } from './grid';
+import { inferLayoutFromSheet } from './layout';
 import { detectColumnCount } from './markers';
 import { orientImage } from './orient';
 import { rectifyPage } from './rectify';
 
-export type ProcessPageResult = { result: PageResult; configUsed: SheetConfig };
+export type ProcessPageResult = { result: PageResult; configUsed: SheetConfig; effectiveThreshold: number };
 
-export async function processPage(
-  pageIndex: number,
-  bitmap: ImageBitmap,
+export type AnalyzeImageResult = {
+  rectifiedData: ImageData;
+  answers: PageResult['detectedAnswers'];
+  flags: PageResult['flags'];
+  gridParams: PageResult['gridParams'];
+  configUsed: SheetConfig;
+  orientationDetected: boolean;
+  rectified: boolean;
+  effectiveThreshold: number;
+};
+
+/**
+ * The pure-ImageData core of the pipeline: orient, auto-detect layout,
+ * rectify, compute grid, sample bubbles. Everything browser-specific
+ * (ImageBitmap, OffscreenCanvas, name-region crop) stays in processPage so
+ * this function can run under Node for regression tests.
+ */
+export async function analyzeImage(
+  imageData: ImageData,
   config: SheetConfig,
-  onStage?: (stage: string) => void,
   opts: { forceConfig?: boolean } = {},
-): Promise<ProcessPageResult> {
-  const yieldTo = () => new Promise<void>(r => setTimeout(r, 0));
-  const stage = async (name: string) => { onStage?.(name); await yieldTo(); };
-
-  await stage('rasterToImageData');
-  const imageData = bitmapToImageData(bitmap);
+  stage: (name: string) => Promise<void> = async () => {},
+): Promise<AnalyzeImageResult> {
   await stage('orient');
   const { image: orientedData, orientationDetected } = orientImage(imageData);
   await stage('detectLayout');
@@ -52,15 +64,24 @@ export async function processPage(
   }
   await stage('rectify');
   const { imageData: rectifiedData, markers, rectified } = rectifyPage(orientedData, activeConfig);
-  await stage('createRectifiedBitmap');
-  const rectifiedBitmap = await createImageBitmap(rectifiedData);
+  await stage('inferLayout');
+  let layoutNote: string | null = null;
+  if (markers && rectified && !opts.forceConfig) {
+    const inference = inferLayoutFromSheet(rectifiedData, markers, activeConfig);
+    layoutNote = inference.note;
+    if (inference.changed) {
+      console.info('[grader] layout inferred from sheet', {
+        from: layoutKey(activeConfig),
+        to: layoutKey(inference.config),
+        note: inference.note,
+      });
+      activeConfig = inference.config;
+    }
+  }
   await stage('computeGrid');
   const gridParams = computeGridParams(rectifiedData, markers, activeConfig);
   await stage('analyzeBubbles');
-  const { answers, flags } = analyzeBubbleGrid(rectifiedData, gridParams, activeConfig);
-  await stage('cropName');
-  const nameCrop = await cropNameRegion(rectifiedData, activeConfig);
-  await stage('done');
+  const { answers, flags, effectiveThreshold } = analyzeBubbleGrid(rectifiedData, gridParams, activeConfig);
 
   if (!orientationDetected) {
     flags.unshift({ message: 'Orientation markers not detected — orientation may be wrong' });
@@ -68,6 +89,37 @@ export async function processPage(
   if (!rectified && gridParams.markersUsed) {
     flags.unshift({ message: 'Only 3 fiducial corners detected — grid not perspective-corrected' });
   }
+  if (layoutNote) {
+    flags.unshift({ message: layoutNote });
+  }
+
+  return {
+    rectifiedData, answers, flags, gridParams,
+    configUsed: activeConfig, orientationDetected, rectified,
+    effectiveThreshold,
+  };
+}
+
+export async function processPage(
+  pageIndex: number,
+  bitmap: ImageBitmap,
+  config: SheetConfig,
+  onStage?: (stage: string) => void,
+  opts: { forceConfig?: boolean } = {},
+): Promise<ProcessPageResult> {
+  const yieldTo = () => new Promise<void>(r => setTimeout(r, 0));
+  const stage = async (name: string) => { onStage?.(name); await yieldTo(); };
+
+  await stage('rasterToImageData');
+  const imageData = bitmapToImageData(bitmap);
+  const {
+    rectifiedData, answers, flags, gridParams, configUsed: activeConfig, effectiveThreshold,
+  } = await analyzeImage(imageData, config, opts, stage);
+  await stage('createRectifiedBitmap');
+  const rectifiedBitmap = await createImageBitmap(rectifiedData);
+  await stage('cropName');
+  const nameCrop = await cropNameRegion(rectifiedData, activeConfig);
+  await stage('done');
 
   const result: PageResult = {
     pageIndex,
@@ -81,7 +133,7 @@ export async function processPage(
     nameCrop,
     rosterName: null,
   };
-  return { result, configUsed: activeConfig };
+  return { result, configUsed: activeConfig, effectiveThreshold };
 }
 
 function bitmapToImageData(bitmap: ImageBitmap): ImageData {
